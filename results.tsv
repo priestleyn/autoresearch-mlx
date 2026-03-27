@@ -8,3 +8,5 @@ c67ad2a	2.695369	26.9	discard	lower weight decay to 0.1
 44cc9e5	2.324182	9.6	discard	remove logit cap
 0143dde	2.288079	10.7	keep	halve total batch size to 2^15
 40c0ab0	2.674085	5.5	discard	halve total batch size to 2^14 with device batch 8
+ab3baaf	2.053288	10.7	keep	shorten warmdown to 25%
+d01c758	2.067087	10.7	discard	shorten warmdown to 10%
