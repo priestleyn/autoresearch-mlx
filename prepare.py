@@ -31,6 +31,7 @@ import tiktoken
 MAX_SEQ_LEN = 2048
 TIME_BUDGET = 300
 EVAL_TOKENS = 3 * 524288
+MAX_EVAL_LOGITS_BYTES = 4 * 1024**3
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -240,6 +241,16 @@ def get_token_bytes():
     return mx.array(token_bytes, dtype=mx.int32)
 
 
+def get_eval_microbatch_size(vocab_size, batch_size, seq_len=MAX_SEQ_LEN):
+    """
+    Cap eval microbatches so the float32 logits buffer stays comfortably below
+    Metal's single-buffer limit on Apple Silicon.
+    """
+    logits_bytes_per_sequence = seq_len * vocab_size * 4
+    max_batch_size = max(1, MAX_EVAL_LOGITS_BYTES // logits_bytes_per_sequence)
+    return min(batch_size, max_batch_size)
+
+
 def _document_batches(split, tokenizer_batch_size=128):
     """Infinite iterator over document batches from parquet files."""
     parquet_paths = list_parquet_files()
@@ -327,18 +338,25 @@ def evaluate_bpb(model, tokenizer, batch_size):
     """
     token_bytes = get_token_bytes()
     val_loader = make_dataloader(tokenizer, batch_size, MAX_SEQ_LEN, "val")
-    steps = EVAL_TOKENS // (batch_size * MAX_SEQ_LEN)
+    microbatch_size = get_eval_microbatch_size(token_bytes.shape[0], batch_size)
+    steps = max(1, EVAL_TOKENS // (batch_size * MAX_SEQ_LEN))
     total_nats = 0.0
     total_bytes = 0
 
     for _ in range(steps):
         x, y, _ = next(val_loader)
-        loss_flat = model(x, y, reduction="none").reshape(-1)
-        y_flat = y.reshape(-1)
-        nbytes = mx.take(token_bytes, y_flat, axis=0)
-        mask = nbytes > 0
-        total_nats += mx.sum(loss_flat * mask).item()
-        total_bytes += int(mx.sum(nbytes).item())
+        for start in range(0, x.shape[0], microbatch_size):
+            end = min(start + microbatch_size, x.shape[0])
+            x_mb = x[start:end]
+            y_mb = y[start:end]
+
+            loss_flat = model(x_mb, y_mb, reduction="none").reshape(-1)
+            y_flat = y_mb.reshape(-1)
+            nbytes = mx.take(token_bytes, y_flat, axis=0)
+            mask = nbytes > 0
+
+            total_nats += mx.sum(loss_flat * mask).item()
+            total_bytes += int(mx.sum(nbytes).item())
 
     if total_bytes == 0:
         return float("inf")
